@@ -1,0 +1,32 @@
+# Local end-to-end demo of the pillion shadow sidecar.
+#
+#   docker compose up --build
+#   curl -X POST localhost:8080/ -d '{"message":"hello pillion"}'
+#
+# The app handles the request normally; pillion sniffs it off the shared network
+# namespace and replays it to LAB_URL. Watch it arrive at the webhook URL.
+#
+# `network_mode: service:app` makes pillion join the app container's network
+# namespace — the local stand-in for two containers sharing a Cloud Run
+# instance's netns. That's why pillion sniffs eth0 / "tcp port 8080" here too.
+services:
+  app:
+    image: nginx:alpine
+    ports:
+      - "8080:8080"
+    volumes:
+      - ./demo/nginx.conf:/etc/nginx/conf.d/default.conf:ro
+
+  pillion:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    network_mode: "service:app" # share the app's netns (Cloud Run sidecar model)
+    cap_add:
+      - NET_RAW # raw capture; granted to the sidecar only, never the app
+    depends_on:
+      - app # app's netns must exist before pillion can join it
+    environment:
+      PCAP_IFACE: "eth0"
+      PCAP_BPF: "tcp port 8080"
+      LAB_URL: "https://webhook.site/e597611d-5f12-4ea4-9d56-83bcff3cfea2"
