@@ -75,14 +75,86 @@ go test ./...
 > Debian/Ubuntu images that's `libpcap-dev`. If your shell has
 > `GO111MODULE=off`, prefix commands with `GO111MODULE=on` or unset it.
 
-## Deploy
+## Build & push the image
 
-Fill in every `<PLACEHOLDER>` in [pillion-service.yaml](pillion-service.yaml),
-then:
+This is the full recipe to get a runnable sidecar image into your project's
+container registry. Copy-paste friendly — set the three variables once and the
+rest follow.
 
 ```sh
-gcloud run services replace pillion-service.yaml --region=<REGION>
+# 1. Set these for your project.
+PROJECT_ID=my-gcp-project          # your GCP project id
+IMAGE=eu.gcr.io/$PROJECT_ID/pillion
+TAG=$(git rev-parse --short HEAD)  # or just "latest"
+
+# 2. One-time: let Docker authenticate to the EU registry.
+gcloud auth configure-docker eu.gcr.io
+
+# 3. Build for Cloud Run's architecture, tag, and push.
+docker build --platform linux/amd64 -t "$IMAGE:$TAG" -t "$IMAGE:latest" .
+docker push "$IMAGE:$TAG"
+docker push "$IMAGE:latest"
 ```
+
+That's it — the pushed image URI is `eu.gcr.io/$PROJECT_ID/pillion:$TAG`. Use it
+as `<PILLION_IMAGE_URI>` in the manifest, or roll it out with the `update`
+command in the next section.
+
+> **Why `--platform linux/amd64` matters.** Cloud Run runs amd64. If you build
+> on an Apple-Silicon / ARM Mac without this flag you'll get an arm64 image that
+> pushes fine but fails to start on Cloud Run with an exec-format error. The
+> flag forces the right architecture (Docker emulates it locally). On an x86
+> machine it's a harmless no-op, so it's safe to always include.
+>
+> `eu.gcr.io` is the EU Container Registry host. If your org has moved to
+> Artifact Registry, the only change is the image prefix, e.g.
+> `europe-docker.pkg.dev/$PROJECT_ID/<repo>/pillion`, and
+> `gcloud auth configure-docker europe-docker.pkg.dev`.
+
+## Deploy
+
+### Day-to-day: `update --container=pillion`
+
+Once the service exists, change just the sidecar — without touching the app
+container or re-applying the whole manifest — with `gcloud run services update`
+scoped to the pillion container:
+
+```sh
+# point the shadow at a different lab target
+gcloud run services update <SERVICE_NAME> --project=<PROJECT_ID> --region=<REGION> \
+  --container=pillion --update-env-vars=LAB_URL=https://other-lab.example.com
+
+# roll out a new sidecar image
+gcloud run services update <SERVICE_NAME> --project=<PROJECT_ID> --region=<REGION> \
+  --container=pillion --image=<PILLION_IMAGE_URI>
+
+# tweak any other knob, e.g. capture filter or worker count
+gcloud run services update <SERVICE_NAME> --project=<PROJECT_ID> --region=<REGION> \
+  --container=pillion --update-env-vars=PCAP_BPF="tcp port 8080",FORWARD_WORKERS=16
+```
+
+`--container=pillion` targets the sidecar by name, so the app container is left
+exactly as-is. `--project` / `--region` make the command independent of whatever
+`gcloud config` happens to be set to, so it lands on the service you mean. Each
+call creates a new revision you can roll back to, and it leaves the
+multi-container wiring (probe, `dependsOn`, `NET_RAW`) intact because it only
+patches the fields you name. This is the command you'll reach for most.
+
+### One-time bootstrap: `replace`
+
+The initial deploy still needs the full manifest, because the multi-container
+layout, the sidecar's `NET_RAW`, the startup probe, and the app's `dependsOn`
+can only be expressed in YAML. Fill in every `<PLACEHOLDER>` in
+[pillion-service.yaml](pillion-service.yaml), then:
+
+```sh
+gcloud run services replace pillion-service.yaml --project=<PROJECT_ID> --region=<REGION>
+```
+
+Also use `replace` if you ever change that structure (add/remove a container,
+change the probe). It's declarative — the live service is made to match the file
+exactly, so fields you drop are reset to defaults. For everything else, prefer
+the scoped `update` above.
 
 The manifest requires:
 
