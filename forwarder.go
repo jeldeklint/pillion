@@ -145,7 +145,12 @@ func (f *Forwarder) Failed() uint64  { return f.failed.Load() }
 // reach the lab.
 func rewrite(ctx context.Context, in *http.Request, base *url.URL) *http.Request {
 	u := *base
+	// Preserve the captured path's exact %xx encoding. Joining only the decoded
+	// Path lets url.String() re-encode from scratch, which collapses things like
+	// %2F into a literal "/" and changes the path's meaning. Carrying RawPath
+	// (the escaped form) alongside Path makes String() emit the original bytes.
 	u.Path = singleJoin(base.Path, in.URL.Path)
+	u.RawPath = singleJoin(base.EscapedPath(), in.URL.EscapedPath())
 	u.RawQuery = in.URL.RawQuery
 
 	var body io.Reader

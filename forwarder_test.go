@@ -64,6 +64,28 @@ func TestRewrite_PreservesAndRetargets(t *testing.T) {
 	}
 }
 
+// Percent-encoded path segments must survive retargeting byte-for-byte —
+// re-encoding a decoded path would turn %2F into a literal "/" and change the
+// request's meaning.
+func TestRewrite_PreservesPercentEncoding(t *testing.T) {
+	base, _ := url.Parse("https://lab.example.com")
+	// %2F (encoded slash), %20 (space), and a non-ASCII byte.
+	in := mustReq(t, "GET", "http://prod/files/a%2Fb/x%20y/caf%C3%A9?q=a%20b&n=%2F", "")
+
+	out := rewrite(context.Background(), in, base)
+
+	if got, want := out.URL.EscapedPath(), "/files/a%2Fb/x%20y/caf%C3%A9"; got != want {
+		t.Errorf("escaped path: got %q, want %q", got, want)
+	}
+	if got, want := out.URL.RawQuery, "q=a%20b&n=%2F"; got != want {
+		t.Errorf("raw query: got %q, want %q", got, want)
+	}
+	// The request-target on the wire must carry the encoded form.
+	if got, want := out.URL.RequestURI(), "/files/a%2Fb/x%20y/caf%C3%A9?q=a%20b&n=%2F"; got != want {
+		t.Errorf("request-target: got %q, want %q", got, want)
+	}
+}
+
 // End-to-end through the worker pool to a test server.
 func TestForwarder_DeliversToLab(t *testing.T) {
 	var hits int64
