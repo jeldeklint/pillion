@@ -34,6 +34,7 @@ type Config struct {
 	BPF       string        // BPF filter, e.g. "tcp port 8080"
 	SnapLen   int32         // must exceed largest request body
 	LabURL    string        // base URL of lab target, e.g. "https://lab.example.com"
+	LabAud    string        // if set, replays carry a GCP ID token for this audience
 	QueueSize int           // bounded forward queue; full => drop
 	Workers   int           // concurrent forwarders
 	FlushIdle time.Duration // flush half-open/idle flows older than this
@@ -45,6 +46,7 @@ func configFromEnv() Config {
 		BPF:       envOr("PCAP_BPF", "tcp port 8080"),
 		SnapLen:   int32(envIntOr("PCAP_SNAPLEN", 262144)),
 		LabURL:    envOr("LAB_URL", ""),
+		LabAud:    envOr("LAB_AUDIENCE", ""),
 		QueueSize: envIntOr("FORWARD_QUEUE", 1024),
 		Workers:   envIntOr("FORWARD_WORKERS", 8),
 		FlushIdle: time.Duration(envIntOr("FLUSH_IDLE_SECS", 30)) * time.Second,
@@ -61,6 +63,9 @@ func main() {
 	defer stop()
 
 	fwd := NewForwarder(cfg.LabURL, cfg.QueueSize, cfg.Workers)
+	if cfg.LabAud != "" {
+		fwd.UseIDToken(cfg.LabAud)
+	}
 	fwd.Start(ctx)
 
 	if err := runCapture(ctx, cfg, fwd); err != nil {

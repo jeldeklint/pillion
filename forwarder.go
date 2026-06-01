@@ -32,6 +32,7 @@ type Forwarder struct {
 	client  *http.Client
 	queue   chan *http.Request
 	workers int
+	tokens  tokenSource // optional: when set, replays carry a minted bearer token
 
 	wg sync.WaitGroup
 
@@ -52,6 +53,15 @@ func NewForwarder(labURL string, queueSize, workers int) *Forwarder {
 		queue:   make(chan *http.Request, queueSize),
 		workers: workers,
 	}
+}
+
+// UseIDToken makes the forwarder authenticate every replay with a Google
+// identity token minted for the given audience (the lab's URL) from the
+// metadata server. Any Authorization header captured from prod is replaced —
+// it's wrong-audience for the lab and must not leak there. The lab's IAM must
+// grant this instance's service account roles/run.invoker.
+func (f *Forwarder) UseIDToken(audience string) {
+	f.tokens = newMetadataTokenSource(audience)
 }
 
 // Submit implements RequestSink. Non-blocking: if the queue is full we drop
@@ -98,6 +108,18 @@ func (f *Forwarder) Shutdown(ctx context.Context) {
 
 func (f *Forwarder) forward(ctx context.Context, captured *http.Request) {
 	out := rewrite(ctx, captured, f.base)
+	if f.tokens != nil {
+		// Replace any captured auth: a prod token is wrong-audience for the lab
+		// and shouldn't leak there. If we can't mint one, drop rather than send
+		// the request unauthenticated (or worse, with the prod credential).
+		out.Header.Del("Authorization")
+		tok, err := f.tokens.Token(ctx)
+		if err != nil {
+			f.failed.Add(1)
+			return
+		}
+		out.Header.Set("Authorization", "Bearer "+tok)
+	}
 	resp, err := f.client.Do(out)
 	if err != nil {
 		f.failed.Add(1)
@@ -117,8 +139,10 @@ func (f *Forwarder) Failed() uint64  { return f.failed.Load() }
 // preserving method, path, query, headers, and body, while fixing host/scheme
 // and stripping hop-by-hop headers. Pure function => directly unit-testable.
 //
-// TODO(you): decide auth handling. If lab rejects prod credentials, strip
-// Authorization / Cookie here. If lab needs them, leave as-is.
+// Auth: when LAB_AUDIENCE is set, forward() replaces Authorization with a
+// minted ID token for the lab (see UseIDToken). Cookies and any other captured
+// credentials are still forwarded as-is — strip them here if they shouldn't
+// reach the lab.
 func rewrite(ctx context.Context, in *http.Request, base *url.URL) *http.Request {
 	u := *base
 	u.Path = singleJoin(base.Path, in.URL.Path)

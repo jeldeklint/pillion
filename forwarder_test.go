@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -12,6 +13,13 @@ import (
 	"testing"
 	"time"
 )
+
+type fakeTokenSource struct {
+	tok string
+	err error
+}
+
+func (f fakeTokenSource) Token(context.Context) (string, error) { return f.tok, f.err }
 
 func mustReq(t *testing.T, method, rawurl, body string) *http.Request {
 	t.Helper()
@@ -159,6 +167,63 @@ func TestForwarder_ConcurrentSubmit(t *testing.T) {
 	if total != goroutines*per {
 		t.Errorf("accounting: sent(%d)+dropped(%d)+failed(%d)=%d, want %d",
 			f.Sent(), f.Dropped(), f.Failed(), total, goroutines*per)
+	}
+}
+
+// With a token source set, replays must carry the minted bearer token, and any
+// Authorization captured from prod must be replaced (wrong audience + leak).
+func TestForwarder_AttachesIDToken(t *testing.T) {
+	var gotAuth atomic.Value
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotAuth.Store(r.Header.Get("Authorization"))
+	}))
+	defer srv.Close()
+
+	f := NewForwarder(srv.URL, 16, 1)
+	f.tokens = fakeTokenSource{tok: "tok-123"}
+	ctx, cancel := context.WithCancel(context.Background())
+	f.Start(ctx)
+
+	req := mustReq(t, "GET", "http://prod/secure", "")
+	req.Header.Set("Authorization", "Bearer prod-leak") // must NOT reach the lab
+	f.Submit(req)
+
+	ctx2, c2 := context.WithTimeout(context.Background(), time.Second)
+	defer c2()
+	f.Shutdown(ctx2)
+	cancel()
+
+	if got := gotAuth.Load(); got != "Bearer tok-123" {
+		t.Errorf("Authorization: got %v, want minted token (prod token must be replaced)", got)
+	}
+}
+
+// If the token can't be minted, the request is dropped — never sent
+// unauthenticated or with the captured prod credential.
+func TestForwarder_TokenErrorDropsRequest(t *testing.T) {
+	var hits int64
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		atomic.AddInt64(&hits, 1)
+	}))
+	defer srv.Close()
+
+	f := NewForwarder(srv.URL, 16, 1)
+	f.tokens = fakeTokenSource{err: errors.New("metadata unavailable")}
+	ctx, cancel := context.WithCancel(context.Background())
+	f.Start(ctx)
+
+	f.Submit(mustReq(t, "GET", "http://prod/x", ""))
+
+	ctx2, c2 := context.WithTimeout(context.Background(), time.Second)
+	defer c2()
+	f.Shutdown(ctx2)
+	cancel()
+
+	if atomic.LoadInt64(&hits) != 0 {
+		t.Error("request reached the lab despite token failure")
+	}
+	if f.Failed() != 1 {
+		t.Errorf("Failed metric: got %d, want 1", f.Failed())
 	}
 }
 

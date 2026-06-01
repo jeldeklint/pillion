@@ -45,6 +45,7 @@ All config is via environment variables so the sidecar is drop-in:
 | Var | Default | Meaning |
 |-----|---------|---------|
 | `LAB_URL` | *(required)* | Base URL of the replay target, e.g. `https://lab.example.com`. |
+| `LAB_AUDIENCE` | *(unset)* | If set, replays carry a Google ID token minted for this audience (the lab's URL). Needed when the lab is an authenticated Cloud Run service. See [Authenticated lab targets](#authenticated-lab-targets). |
 | `PCAP_IFACE` | `any` | Interface to capture on. `any` (libpcap's all-interfaces pseudo-device) is the right choice on Cloud Run, which has no `eth0`. |
 | `PCAP_BPF` | `tcp port 8080` | BPF filter; match your app's `containerPort`. |
 | `PCAP_SNAPLEN` | `262144` | Capture snap length; must exceed your largest request body. |
@@ -168,14 +169,40 @@ roll back to.
   As a lossy test shadow that's fine; add `--no-cpu-throttling` only if you need
   capture to keep running during idle periods.
 
+### Authenticated lab targets
+
+If the lab is an authenticated Cloud Run service (rejects unauthenticated
+calls), set `LAB_AUDIENCE` to the lab's URL. pillion then mints a Google
+identity token for that audience from the instance metadata server and attaches
+it to every replay (replacing any `Authorization` captured from prod — that
+token is wrong-audience for the lab and shouldn't leak there). If a token can't
+be minted, the request is dropped rather than sent unauthenticated.
+
+```sh
+# 1. Tell pillion to authenticate replays to the lab
+gcloud run services update <SERVICE_NAME> --project=<PROJECT_ID> --region=<REGION> \
+  --container=pillion --update-env-vars=LAB_AUDIENCE=https://lab-xyz.a.run.app
+
+# 2. Let this service's runtime SA invoke the lab
+gcloud run services add-iam-policy-binding <LAB_SERVICE> \
+  --project=<LAB_PROJECT> --region=<REGION> \
+  --member="serviceAccount:<RUNTIME_SA>" --role=roles/run.invoker
+```
+
+`LAB_AUDIENCE` is the lab's origin (scheme + host, no path), which for Cloud Run
+is the same as `LAB_URL`. `<RUNTIME_SA>` is the service account the pillion
+sidecar runs as (the service's runtime SA); find it with
+`gcloud run services describe <SERVICE_NAME> --format='value(spec.template.spec.serviceAccountName)'`.
+
 ## Caveats & TODO
 
 - **HTTP/1.1 only.** HTTP/2 / gRPC and TLS-terminated-in-app traffic are not
   reassembled into requests. pillion sees plaintext HTTP on the wire.
-- **Auth replay is unresolved.** `rewrite()` forwards `Authorization` / `Cookie`
-  headers as-is. If the lab rejects prod credentials (or you don't want prod
-  creds hitting the lab), strip them there — see the `TODO` in
-  [forwarder.go](forwarder.go).
+- **Auth replay.** For an authenticated Cloud Run lab, set `LAB_AUDIENCE` (see
+  [above](#authenticated-lab-targets)) — pillion mints an ID token and replaces
+  the captured `Authorization`. Without `LAB_AUDIENCE`, headers (including
+  `Cookie` and any `Authorization`) are forwarded as-is; strip them in
+  `rewrite()` if you don't want prod creds reaching the lab.
 - **Lossy by design.** Drops are counted (`Dropped()` / `Sent()` / `Failed()`)
   but not yet exported to Cloud Monitoring.
 - Keep `maxScale` low while shadowing.
