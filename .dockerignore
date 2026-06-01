@@ -1,0 +1,17 @@
+# VCS & meta
+.git
+.gitignore
+.dockerignore
+.gcloudignore
+
+# Not needed to build the binary
+README.md
+pillion-service.yaml
+*_test.go
+
+# Local artifacts / noise
+/pillion
+*.out
+coverage.*
+.DS_Store
+*.log

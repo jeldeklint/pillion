@@ -1,0 +1,84 @@
+# Cloud Run service with the pillion shadow sidecar.
+#
+# Deploy:  gcloud run services replace pillion-service.yaml --region=<REGION>
+#
+# Why YAML and not `gcloud run deploy` flags: the sidecar needs a startup probe
+# and the app needs depends_on, neither of which is expressible cleanly on the
+# gcloud CLI for multi-container. Edit-via-YAML is the supported path.
+#
+# Fill in every <PLACEHOLDER>.
+apiVersion: serving.knative.dev/v1
+kind: Service
+metadata:
+  name: <SERVICE_NAME>
+  labels:
+    cloud.googleapis.com/location: <REGION>
+  annotations:
+    run.googleapis.com/launch-stage: GA
+spec:
+  template:
+    metadata:
+      annotations:
+        # Gen2 execution environment: needed for full libpcap / NET_RAW support.
+        run.googleapis.com/execution-environment: gen2
+        # CPU ALWAYS allocated. Without this the sidecar is throttled between
+        # requests and silently drops packets / stalls forwarding.
+        run.googleapis.com/cpu-throttling: "false"
+        autoscaling.knative.dev/maxScale: "<MAX_INSTANCES>"  # keep low while shadowing
+    spec:
+      containers:
+        # ----- App (ingress) container: UNCHANGED -----
+        # Still the ingress container, still owns the port. We do not touch it.
+        - name: app
+          image: <APP_IMAGE_URI>
+          ports:
+            - name: http1
+              containerPort: 8080      # your app's real port
+          resources:
+            limits:
+              cpu: "1"
+              memory: 512Mi
+          # Make the app wait for pillion to be capturing before it can receive
+          # traffic, so we don't miss the first requests after a cold start.
+          dependsOn:
+            - pillion
+
+        # ----- pillion: passive shadow sidecar -----
+        - name: pillion
+          image: <PILLION_IMAGE_URI>
+          # The whole reason for the sidecar approach: raw capture needs
+          # NET_RAW, granted HERE, never on the app.
+          securityContext:
+            capabilities:
+              add:
+                - NET_RAW
+          env:
+            - name: PCAP_IFACE
+              value: "eth0"
+            - name: PCAP_BPF
+              value: "tcp port 8080"        # match the app's containerPort
+            - name: PCAP_SNAPLEN
+              value: "262144"               # must exceed your largest request body
+            - name: LAB_URL
+              value: "<LAB_BASE_URL>"       # e.g. https://lab.example.com
+            - name: FORWARD_QUEUE
+              value: "1024"
+            - name: FORWARD_WORKERS
+              value: "8"
+            - name: FLUSH_IDLE_SECS
+              value: "30"
+          resources:
+            limits:
+              cpu: "1"
+              memory: 512Mi
+          # Gates app startup (via dependsOn) until pillion is listening on its
+          # health port, which it opens only AFTER the pcap handle is live and
+          # the BPF filter is set (see serveHealth + runCapture). So a passing
+          # probe genuinely means "capture is up". Override the port with
+          # PILLION_HC_PORT if 12345 clashes.
+          startupProbe:
+            tcpSocket:
+              port: 12345
+            periodSeconds: 5
+            failureThreshold: 12
+            timeoutSeconds: 2

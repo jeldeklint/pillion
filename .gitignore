@@ -1,0 +1,14 @@
+# Compiled binary (module name)
+/pillion
+
+# Test & coverage output
+*.out
+coverage.*
+
+# Editor / OS / tooling noise
+.DS_Store
+*.log
+
+# Go workspace files
+go.work
+go.work.sum
