@@ -21,9 +21,11 @@ spec:
       annotations:
         # Gen2 execution environment: needed for full libpcap / NET_RAW support.
         run.googleapis.com/execution-environment: gen2
-        # CPU ALWAYS allocated. Without this the sidecar is throttled between
-        # requests and silently drops packets / stalls forwarding.
-        run.googleapis.com/cpu-throttling: "false"
+        # Note: CPU throttling is left at the Cloud Run default. Throttling is
+        # per-instance and gated by the app's request activity, so while the app
+        # is serving, pillion gets CPU too. As a lossy test shadow it tolerates
+        # the throttled gaps. If you ever need capture during idle periods, add:
+        #   run.googleapis.com/cpu-throttling: "false"   # CPU always allocated
         autoscaling.knative.dev/maxScale: "<MAX_INSTANCES>"  # keep low while shadowing
     spec:
       containers:
@@ -53,20 +55,23 @@ spec:
               add:
                 - NET_RAW
           env:
-            - name: PCAP_IFACE
-              value: "eth0"
-            - name: PCAP_BPF
-              value: "tcp port 8080"        # match the app's containerPort
-            - name: PCAP_SNAPLEN
-              value: "262144"               # must exceed your largest request body
+            # --- Required ---
             - name: LAB_URL
               value: "<LAB_BASE_URL>"       # e.g. https://lab.example.com
+            # --- Optional: values below are the built-in defaults. Delete any
+            #     line to use the default, or override as needed. ---
+            - name: PCAP_IFACE
+              value: "eth0"                 # default: eth0
+            - name: PCAP_BPF
+              value: "tcp port 8080"        # default: tcp port 8080 (match the app's containerPort)
+            - name: PCAP_SNAPLEN
+              value: "262144"               # default: 262144 (must exceed your largest request body)
             - name: FORWARD_QUEUE
-              value: "1024"
+              value: "1024"                 # default: 1024
             - name: FORWARD_WORKERS
-              value: "8"
+              value: "8"                    # default: 8
             - name: FLUSH_IDLE_SECS
-              value: "30"
+              value: "30"                   # default: 30
           resources:
             limits:
               cpu: "1"

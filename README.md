@@ -87,9 +87,12 @@ gcloud run services replace pillion-service.yaml --region=<REGION>
 The manifest requires:
 
 - **Gen2 execution environment** — needed for full libpcap / `NET_RAW` support.
-- **CPU always allocated** (`cpu-throttling: "false"`) — otherwise the sidecar is
-  throttled between requests and silently drops packets / stalls forwarding.
 - **`NET_RAW`** granted on the pillion container only, never on the app.
+
+CPU throttling is left at the Cloud Run default: it's per-instance and gated by
+the app's request activity, so pillion gets CPU whenever the app is serving.
+As a lossy test shadow that's fine. Set `run.googleapis.com/cpu-throttling:
+"false"` only if you need capture to keep running during idle periods.
 
 ## Caveats & TODO
 
