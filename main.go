@@ -30,7 +30,7 @@ const captureReadTimeout = time.Second
 
 // Config is read from env so the sidecar is drop-in via Cloud Run env vars.
 type Config struct {
-	Iface     string        // interface to capture on, e.g. "eth0"
+	Iface     string        // interface to capture on; "any" (default) works on Cloud Run gen1/gen2
 	BPF       string        // BPF filter, e.g. "tcp port 8080"
 	SnapLen   int32         // must exceed largest request body
 	LabURL    string        // base URL of lab target, e.g. "https://lab.example.com"
@@ -41,7 +41,7 @@ type Config struct {
 
 func configFromEnv() Config {
 	return Config{
-		Iface:     envOr("PCAP_IFACE", "eth0"),
+		Iface:     envOr("PCAP_IFACE", "any"),
 		BPF:       envOr("PCAP_BPF", "tcp port 8080"),
 		SnapLen:   int32(envIntOr("PCAP_SNAPLEN", 262144)),
 		LabURL:    envOr("LAB_URL", ""),

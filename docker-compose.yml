@@ -27,6 +27,6 @@ services:
     depends_on:
       - app # app's netns must exist before pillion can join it
     environment:
-      PCAP_IFACE: "eth0"
+      # PCAP_IFACE defaults to "any" (also what Cloud Run needs) — left unset here.
       PCAP_BPF: "tcp port 8080"
       LAB_URL: "https://webhook.site/e597611d-5f12-4ea4-9d56-83bcff3cfea2"

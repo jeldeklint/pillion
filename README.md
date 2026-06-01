@@ -45,7 +45,7 @@ All config is via environment variables so the sidecar is drop-in:
 | Var | Default | Meaning |
 |-----|---------|---------|
 | `LAB_URL` | *(required)* | Base URL of the replay target, e.g. `https://lab.example.com`. |
-| `PCAP_IFACE` | `eth0` | Interface to capture on. |
+| `PCAP_IFACE` | `any` | Interface to capture on. `any` (libpcap's all-interfaces pseudo-device) is the right choice on Cloud Run, which has no `eth0`. |
 | `PCAP_BPF` | `tcp port 8080` | BPF filter; match your app's `containerPort`. |
 | `PCAP_SNAPLEN` | `262144` | Capture snap length; must exceed your largest request body. |
 | `FORWARD_QUEUE` | `1024` | Bounded forward queue size; full ⇒ drop. |
@@ -160,9 +160,9 @@ roll back to.
 
 - **Gen2 execution environment** (`--execution-environment=gen2`) — provides the
   raw packet-capture support libpcap needs. No `securityContext` / `NET_RAW` is
-  required (Cloud Run rejects one anyway). Capture also works on gen1, but then
-  set `PCAP_IFACE=any` and drop `PCAP_BPF` — gen1 supports neither a pinned
-  interface nor a kernel BPF filter.
+  required (Cloud Run rejects one anyway). Capture also works on gen1, but there
+  drop `PCAP_BPF` — gen1 doesn't support a kernel BPF filter. (The default
+  `PCAP_IFACE=any` is already correct for both.)
 - **CPU throttling** is left at the Cloud Run default: per-instance and gated by
   the app's request activity, so pillion gets CPU whenever the app is serving.
   As a lossy test shadow that's fine; add `--no-cpu-throttling` only if you need
