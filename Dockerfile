@@ -1,5 +1,7 @@
 # pillion needs cgo + libpcap (gopacket/pcap), so this is a cgo build, not a
-# static scratch image.
+# static scratch image. Build it on Cloud Build (`gcloud builds submit`), which
+# runs on amd64 — the architecture Cloud Run uses — so no cross-arch handling is
+# needed here.
 
 FROM golang:1.22-bookworm AS build
 WORKDIR /src

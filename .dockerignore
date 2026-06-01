@@ -6,7 +6,8 @@
 
 # Not needed to build the binary
 README.md
-pillion-service.yaml
+docker-compose.yml
+demo/
 *_test.go
 
 # Local artifacts / noise

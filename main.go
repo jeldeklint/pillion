@@ -63,13 +63,7 @@ func main() {
 	fwd := NewForwarder(cfg.LabURL, cfg.QueueSize, cfg.Workers)
 	fwd.Start(ctx)
 
-	// Health gate: the startup probe (and thus the app's dependsOn) waits for
-	// this port to accept connections. We open it only once capture is live,
-	// so the app never receives traffic before pillion is sniffing.
-	ready := make(chan struct{})
-	go serveHealth(ctx, envOr("PILLION_HC_PORT", "12345"), ready)
-
-	if err := runCapture(ctx, cfg, fwd, ready); err != nil {
+	if err := runCapture(ctx, cfg, fwd); err != nil {
 		log.Printf("capture stopped: %v", err)
 	}
 
@@ -86,7 +80,7 @@ func main() {
 // runCapture opens the live device and feeds packets to the reassembler.
 // Separated from the assembler/forwarder so those can be unit-tested without
 // any network access (see assembler_test.go).
-func runCapture(ctx context.Context, cfg Config, fwd *Forwarder, ready chan struct{}) error {
+func runCapture(ctx context.Context, cfg Config, fwd *Forwarder) error {
 	// Use a finite read timeout, NOT pcap.BlockForever. With BlockForever the
 	// reader goroutine parks inside libpcap holding the handle's mutex, so the
 	// deferred handle.Close() on shutdown deadlocks waiting for that mutex and
@@ -107,10 +101,6 @@ func runCapture(ctx context.Context, cfg Config, fwd *Forwarder, ready chan stru
 	factory := NewHTTPStreamFactory(fwd)
 	pool := reassembly.NewStreamPool(factory)
 	asm := reassembly.NewAssembler(pool)
-
-	// Capture is live: the BPF filter is set and the packet source is open.
-	// Signal the health server so the startup probe passes and the app starts.
-	close(ready)
 
 	src := gopacket.NewPacketSource(handle, handle.LinkType())
 	packets := src.Packets()

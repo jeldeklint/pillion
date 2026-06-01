@@ -1,7 +1,21 @@
-# Exclude everything by default.
+# Controls what `gcloud builds submit` uploads as the build context. Keep the
+# build inputs (Dockerfile, Go sources, go.mod/go.sum); drop everything else.
 #
-# Deployment uses a prebuilt image referenced from pillion-service.yaml via
-# `gcloud run services replace`, so gcloud never needs to upload any source.
-# If you switch to `gcloud builds submit` / `--source`, un-ignore what the
-# build needs (e.g. !*.go, !go.mod, !go.sum, !Dockerfile).
-*
+# (Image-reference deploys — `gcloud run deploy --image` — don't upload source,
+# so this file doesn't affect them.)
+.git
+.gitignore
+.dockerignore
+.gcloudignore
+
+# Not needed to build the image
+README.md
+docker-compose.yml
+demo/
+
+# Local artifacts / noise
+/pillion
+*.out
+coverage.*
+.DS_Store
+*.log
