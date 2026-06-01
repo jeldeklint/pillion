@@ -22,6 +22,12 @@ import (
 	"github.com/google/gopacket/reassembly"
 )
 
+// captureReadTimeout bounds how long a single libpcap read blocks. It must be
+// finite (not pcap.BlockForever) so the handle's mutex is released periodically
+// and Close() can't deadlock on shutdown. It also caps how long the capture
+// goroutine takes to notice Close(); 1s is well inside any shutdown grace.
+const captureReadTimeout = time.Second
+
 // Config is read from env so the sidecar is drop-in via Cloud Run env vars.
 type Config struct {
 	Iface     string        // interface to capture on, e.g. "eth0"
@@ -72,13 +78,22 @@ func main() {
 	drainCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
 	fwd.Shutdown(drainCtx)
+
+	log.Printf("pillion: shut down (sent=%d failed=%d dropped=%d)",
+		fwd.Sent(), fwd.Failed(), fwd.Dropped())
 }
 
 // runCapture opens the live device and feeds packets to the reassembler.
 // Separated from the assembler/forwarder so those can be unit-tested without
 // any network access (see assembler_test.go).
 func runCapture(ctx context.Context, cfg Config, fwd *Forwarder, ready chan struct{}) error {
-	handle, err := pcap.OpenLive(cfg.Iface, cfg.SnapLen, false /*promisc*/, pcap.BlockForever)
+	// Use a finite read timeout, NOT pcap.BlockForever. With BlockForever the
+	// reader goroutine parks inside libpcap holding the handle's mutex, so the
+	// deferred handle.Close() on shutdown deadlocks waiting for that mutex and
+	// the process hangs until it's SIGKILLed. A finite timeout makes the reader
+	// release the mutex periodically so Close() can proceed; real packets still
+	// return immediately and timeouts are absorbed by gopacket's packet source.
+	handle, err := pcap.OpenLive(cfg.Iface, cfg.SnapLen, false /*promisc*/, captureReadTimeout)
 	if err != nil {
 		return err
 	}
