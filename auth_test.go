@@ -7,6 +7,19 @@ import (
 	"time"
 )
 
+func TestParseAccessToken(t *testing.T) {
+	tok, exp, err := parseAccessToken([]byte(`{"access_token":"ya29.abc","expires_in":3599,"token_type":"Bearer"}`))
+	if err != nil || tok != "ya29.abc" {
+		t.Fatalf("got tok=%q err=%v", tok, err)
+	}
+	if until := time.Until(exp); until < 3590*time.Second || until > 3600*time.Second {
+		t.Errorf("expiry: want ~3599s out, got %v", until)
+	}
+	if _, _, err := parseAccessToken([]byte(`{"error":"nope"}`)); err == nil {
+		t.Error("response without access_token must be an error")
+	}
+}
+
 func TestJWTExpiry(t *testing.T) {
 	exp := time.Now().Add(time.Hour).Truncate(time.Second)
 	payload := base64.RawURLEncoding.EncodeToString([]byte(fmt.Sprintf(`{"exp":%d}`, exp.Unix())))

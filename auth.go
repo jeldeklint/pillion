@@ -13,33 +13,66 @@ import (
 	"time"
 )
 
-// tokenSource yields a bearer token used to authenticate replayed requests to
-// the lab. metadataTokenSource implements it in production; tests fake it.
+// tokenSource yields a bearer token used to authenticate outbound calls (lab
+// replays, Pub/Sub publishes). metadataTokenSource implements it in
+// production; tests fake it.
 type tokenSource interface {
 	Token(ctx context.Context) (string, error)
 }
 
-// metadataIdentityURL is the GCE/Cloud Run metadata endpoint that mints a
-// Google-signed OIDC identity token for the instance's service account.
-const metadataIdentityURL = "http://metadata.google.internal/computeMetadata/v1/instance/service-accounts/default/identity"
+// The GCE/Cloud Run metadata endpoints that mint credentials for the instance's
+// service account: a Google-signed OIDC identity token (audience-scoped, for
+// calling authenticated Cloud Run services) and an OAuth2 access token (for
+// Google APIs such as Pub/Sub).
+const (
+	metadataIdentityURL    = "http://metadata.google.internal/computeMetadata/v1/instance/service-accounts/default/identity"
+	metadataAccessTokenURL = "http://metadata.google.internal/computeMetadata/v1/instance/service-accounts/default/token"
+)
 
-// metadataTokenSource fetches an identity token scoped to a fixed audience (the
-// lab's URL) from the metadata server and caches it until shortly before it
-// expires. Safe for concurrent use by the forwarder's workers.
+// metadataTokenSource fetches a token from the metadata server and caches it
+// until shortly before it expires. parse turns the response body into the
+// token and its expiry. Safe for concurrent use by the forwarder's workers.
 type metadataTokenSource struct {
-	audience string
-	client   *http.Client
+	url    string
+	parse  func(body []byte) (token string, expiry time.Time, err error)
+	client *http.Client
 
 	mu     sync.Mutex
 	token  string
 	expiry time.Time
 }
 
+// newMetadataTokenSource mints identity tokens for a fixed audience (the lab's
+// URL).
 func newMetadataTokenSource(audience string) *metadataTokenSource {
 	return &metadataTokenSource{
-		audience: audience,
-		client:   &http.Client{Timeout: 5 * time.Second},
+		url: metadataIdentityURL + "?audience=" + url.QueryEscape(audience),
+		parse: func(body []byte) (string, time.Time, error) {
+			tok := strings.TrimSpace(string(body))
+			return tok, jwtExpiry(tok), nil
+		},
+		client: &http.Client{Timeout: 5 * time.Second},
 	}
+}
+
+// newMetadataAccessTokenSource mints OAuth2 access tokens for Google APIs.
+func newMetadataAccessTokenSource() *metadataTokenSource {
+	return &metadataTokenSource{
+		url:    metadataAccessTokenURL,
+		parse:  parseAccessToken,
+		client: &http.Client{Timeout: 5 * time.Second},
+	}
+}
+
+func parseAccessToken(body []byte) (string, time.Time, error) {
+	var t struct {
+		AccessToken string `json:"access_token"`
+		ExpiresIn   int    `json:"expires_in"`
+	}
+	if err := json.Unmarshal(body, &t); err != nil || t.AccessToken == "" {
+		return "", time.Time{}, fmt.Errorf("metadata access token: unexpected response %q", body)
+	}
+	return t.AccessToken, time.Now().Add(time.Duration(t.ExpiresIn) * time.Second), nil
 }
 
 func (m *metadataTokenSource) Token(ctx context.Context) (string, error) {
@@ -51,8 +84,7 @@ func (m *metadataTokenSource) Token(ctx context.Context) (string, error) {
 		return m.token, nil
 	}
 
-	u := metadataIdentityURL + "?audience=" + url.QueryEscape(m.audience)
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, m.url, nil)
 	if err != nil {
 		return "", err
 	}
@@ -65,14 +97,16 @@ func (m *metadataTokenSource) Token(ctx context.Context) (string, error) {
 	defer resp.Body.Close()
 	body, _ := io.ReadAll(resp.Body)
 	if resp.StatusCode != http.StatusOK {
-		return "", fmt.Errorf("metadata identity token: status %d: %s",
+		return "", fmt.Errorf("metadata token: status %d: %s",
 			resp.StatusCode, strings.TrimSpace(string(body)))
 	}
 
-	token := strings.TrimSpace(string(body))
-	m.token = token
-	m.expiry = jwtExpiry(token)
-	return token, nil
+	tok, exp, err := m.parse(body)
+	if err != nil {
+		return "", err
+	}
+	m.token, m.expiry = tok, exp
+	return tok, nil
 }
 
 // jwtExpiry extracts the exp claim from a JWT. On any parse failure it falls

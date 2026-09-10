@@ -2,8 +2,8 @@
 
 A passive HTTP/1.1 shadow sidecar for Cloud Run. It rides along with your app
 container, sniffs the inbound requests on the shared network namespace, and
-replays them — fire-and-forget — at a separate lab target. It never touches the
-app container and never sits in the request path.
+replays them — fire-and-forget — at a lab target, a Pub/Sub topic, or both. It
+never touches the app container and never sits in the request path.
 
 > Live shadow, requests only, drop-on-overflow.
 
@@ -34,9 +34,11 @@ shed load, not back up.
 | File | Responsibility |
 |------|----------------|
 | [main.go](main.go) | Env config, signal handling, the libpcap capture loop, and idle-flow flushing. |
-| [assembler.go](assembler.go) | gopacket `reassembly.StreamFactory`; `extractRequests` reads sequential HTTP/1.1 requests off a reassembled stream (handles keep-alive pipelining and chunked bodies). Network-free, so it's directly testable. |
-| [reader.go](reader.go) | `streamReader`, a non-blocking buffered byte pipe between the reassembler callback and the HTTP parser — so parsing never stalls reassembly. |
-| [forwarder.go](forwarder.go) | `Forwarder`: bounded queue + worker pool, drop-on-overflow. `rewrite()` is a pure function that retargets a captured request at the lab base URL and strips hop-by-hop headers. |
+| [assembler.go](assembler.go) | gopacket `reassembly.StreamFactory`: one stream per TCP connection with a parser per direction (the response side fails to parse and is discarded). `extractRequests` reads sequential HTTP/1.1 requests off a reassembled stream (handles keep-alive pipelining and chunked bodies). Network-free, so it's directly testable. |
+| [reader.go](reader.go) | `streamReader`, a buffered byte pipe between the reassembler callback and the HTTP parser. Applies backpressure while the parser is alive (libpcap delivers in bursts) and discards once it has quit, so a dead parser can never stall capture. |
+| [forwarder.go](forwarder.go) | `Forwarder`: bounded queue + worker pool, drop-on-overflow, fanning each request out to every configured `sender`. `httpReplayer` is the HTTP sink; its `rewrite()` is a pure function that retargets a captured request at the lab base URL and strips hop-by-hop headers. |
+| [pubsub.go](pubsub.go) | `pubsubPublisher`: the Pub/Sub sink. Publishes each captured request as its raw HTTP/1.1 wire bytes through the REST API, stdlib only. |
+| [auth.go](auth.go) | Metadata-server token sources: identity tokens for authenticated labs, access tokens for Pub/Sub. |
 
 ## Configuration
 
@@ -44,13 +46,15 @@ All config is via environment variables so the sidecar is drop-in:
 
 | Var | Default | Meaning |
 |-----|---------|---------|
-| `LAB_URL` | *(required)* | Base URL of the replay target, e.g. `https://lab.example.com`. |
+| `LAB_URL` | *(unset)* | Base URL of the HTTP replay target, e.g. `https://lab.example.com`. At least one of `LAB_URL` / `PUBSUB_TOPIC` must be set. |
 | `LAB_AUDIENCE` | *(unset)* | If set, replays carry a Google ID token minted for this audience (the lab's URL). Needed when the lab is an authenticated Cloud Run service. See [Authenticated lab targets](#authenticated-lab-targets). |
+| `PUBSUB_TOPIC` | *(unset)* | If set, each captured request is also published to this topic (`projects/<p>/topics/<t>`) as raw HTTP/1.1 bytes. See [Publishing to Pub/Sub](#publishing-to-pubsub). |
+| `PUBSUB_EMULATOR_HOST` | *(unset)* | `host:port` of a local Pub/Sub emulator. Publishes go there in plaintext with no token, as with the official clients. Local testing only. |
 | `PCAP_IFACE` | `any` | Interface to capture on. `any` (libpcap's all-interfaces pseudo-device) is the right choice on Cloud Run, which has no `eth0`. |
 | `PCAP_BPF` | `tcp port 8080` | BPF filter; match your app's `containerPort`. |
 | `PCAP_SNAPLEN` | `262144` | Capture snap length; must exceed your largest request body. |
 | `FORWARD_QUEUE` | `1024` | Bounded forward queue size; full ⇒ drop. |
-| `FORWARD_WORKERS` | `8` | Concurrent forwarders. |
+| `FORWARD_WORKERS` | `8` | Concurrent forwarders. Throughput is bounded by workers ÷ target latency; see [Sizing](#publishing-to-pubsub). |
 | `FLUSH_IDLE_SECS` | `30` | Flush half-open/idle flows older than this. |
 
 ## Build, test, run
@@ -194,6 +198,70 @@ is the same as `LAB_URL`. `<RUNTIME_SA>` is the service account the pillion
 sidecar runs as (the service's runtime SA); find it with
 `gcloud run services describe <SERVICE_NAME> --format='value(spec.template.spec.serviceAccountName)'`.
 
+### Publishing to Pub/Sub
+
+Set `PUBSUB_TOPIC` to publish every captured request to a topic, instead of or
+alongside HTTP replay (with both set, each request goes to both). A message's
+`data` is the request's raw HTTP/1.1 wire bytes — request line, headers, body —
+so any consumer gets it back with `http.ReadRequest` (or its equivalent) and
+there is no schema to agree on. Nothing is rewritten: the captured `Host`,
+`Cookie` and `Authorization` go out as-is. Publishes are authenticated with an
+access token from the metadata server, so the runtime SA needs to be allowed
+to publish:
+
+```sh
+# 1. Point pillion at the topic
+gcloud run services update <SERVICE_NAME> --project=<PROJECT_ID> --region=<REGION> \
+  --container=pillion --update-env-vars=PUBSUB_TOPIC=projects/<PROJECT_ID>/topics/<TOPIC>
+
+# 2. Let this service's runtime SA publish to it
+gcloud pubsub topics add-iam-policy-binding <TOPIC> --project=<PROJECT_ID> \
+  --member="serviceAccount:<RUNTIME_SA>" --role=roles/pubsub.publisher
+```
+
+One publish call per request, no batching or retries — the same lossy contract
+as HTTP replay. A request over Pub/Sub's 10 MB message limit fails and is
+counted.
+
+**Sizing.** Each worker does one publish at a time, so throughput is bounded by
+`FORWARD_WORKERS` ÷ publish latency. At a typical 50 ms round trip to the
+Pub/Sub API the default 8 workers sustain about 160 requests/s; above that the
+queue fills in seconds and the excess is dropped (and counted). Set
+`FORWARD_WORKERS` to roughly `2 × peak rps × latency in seconds`, e.g. 32 for
+250 rps. Workers are goroutines with one warm connection each, and in local
+tests a published request cost about 150 µs of CPU, so 250 rps is a few percent
+of one vCPU. Capture itself keeps up with bursts well past 50k requests/s; the
+shutdown log's `capture stats` line shows whether the kernel ever dropped a
+packet on you.
+
+#### Try it locally against the emulator
+
+No GCP needed: run the Pub/Sub emulator, point `PUBSUB_EMULATOR_HOST` at it,
+and pull the captured request straight back out. Native capture needs raw
+socket access (root, or the `access_bpf` group on macOS); the interface is
+`lo0` on macOS, `lo` on Linux.
+
+```sh
+docker run -d --rm --name pubsub -p 127.0.0.1:8085:8085 \
+  gcr.io/google.com/cloudsdktool/google-cloud-cli:emulators \
+  gcloud beta emulators pubsub start --host-port=0.0.0.0:8085 --project=demo
+curl -X PUT localhost:8085/v1/projects/demo/topics/shadow
+curl -X PUT localhost:8085/v1/projects/demo/subscriptions/shadow-sub \
+  -H 'Content-Type: application/json' -d '{"topic":"projects/demo/topics/shadow"}'
+
+python3 -m http.server 8080 --bind 127.0.0.1 &          # any app listening on 8080
+PCAP_IFACE=lo0 PCAP_BPF='tcp port 8080' PUBSUB_EMULATOR_HOST=127.0.0.1:8085 \
+  PUBSUB_TOPIC=projects/demo/topics/shadow ./pillion &
+
+curl -s -o /dev/null 127.0.0.1:8080/api/things -d '{"message":"hello pillion"}'
+curl -s -X POST localhost:8085/v1/projects/demo/subscriptions/shadow-sub:pull \
+  -H 'Content-Type: application/json' -d '{"maxMessages":10}' \
+  | jq -r '.receivedMessages[].message.data | @base64d'
+```
+
+The last command prints the captured `POST /api/things HTTP/1.1` request,
+headers and body, byte-for-byte.
+
 ## Caveats & TODO
 
 - **HTTP/1.1 only.** HTTP/2 / gRPC and TLS-terminated-in-app traffic are not
@@ -203,6 +271,12 @@ sidecar runs as (the service's runtime SA); find it with
   the captured `Authorization`. Without `LAB_AUDIENCE`, headers (including
   `Cookie` and any `Authorization`) are forwarded as-is; strip them in
   `rewrite()` if you don't want prod creds reaching the lab.
+- **Packet loss costs the connection.** If the kernel drops packets (see the
+  `capture stats` line logged at shutdown), the affected connection can't be
+  parsed past the gap and is skipped until it's recycled. Likewise a keep-alive
+  connection joined mid-message at startup.
 - **Lossy by design.** Drops are counted (`Dropped()` / `Sent()` / `Failed()`)
-  but not yet exported to Cloud Monitoring.
+  but not yet exported to Cloud Monitoring. Only the first delivery failure is
+  logged, so a misconfigured target (bad topic, missing IAM) still shows up in
+  Cloud Run logs without flooding them.
 - Keep `maxScale` low while shadowing.

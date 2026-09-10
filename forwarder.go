@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"io"
+	"log"
 	"net/http"
 	"net/url"
 	"strings"
@@ -25,43 +26,35 @@ var hopByHop = map[string]bool{
 	"Upgrade":             true,
 }
 
-// Forwarder replays captured requests to the lab target, fire-and-forget,
-// with bounded concurrency and drop-on-overflow so capture never blocks.
+// sender delivers one captured request to a target. httpReplayer replays it to
+// the lab; pubsubPublisher publishes it to a topic. Senders must leave the
+// captured request (including its body) readable for the next sender.
+type sender interface {
+	Send(ctx context.Context, captured *http.Request) error
+}
+
+// Forwarder fans captured requests out to every configured sender,
+// fire-and-forget, with bounded concurrency and drop-on-overflow so capture
+// never blocks.
 type Forwarder struct {
-	base    *url.URL
-	client  *http.Client
+	sinks   []sender
 	queue   chan *http.Request
 	workers int
-	tokens  tokenSource // optional: when set, replays carry a minted bearer token
 
 	wg sync.WaitGroup
 
 	// metrics (atomic): observable via logs/Cloud Monitoring later.
-	dropped  atomic.Uint64
-	sent     atomic.Uint64
-	failed   atomic.Uint64
+	dropped atomic.Uint64
+	sent    atomic.Uint64
+	failed  atomic.Uint64
 }
 
-func NewForwarder(labURL string, queueSize, workers int) *Forwarder {
-	base, err := url.Parse(labURL)
-	if err != nil {
-		panic("invalid LAB_URL: " + err.Error())
-	}
+func NewForwarder(queueSize, workers int, sinks ...sender) *Forwarder {
 	return &Forwarder{
-		base:    base,
-		client:  &http.Client{Timeout: 10 * time.Second},
+		sinks:   sinks,
 		queue:   make(chan *http.Request, queueSize),
 		workers: workers,
 	}
-}
-
-// UseIDToken makes the forwarder authenticate every replay with a Google
-// identity token minted for the given audience (the lab's URL) from the
-// metadata server. Any Authorization header captured from prod is replaced —
-// it's wrong-audience for the lab and must not leak there. The lab's IAM must
-// grant this instance's service account roles/run.invoker.
-func (f *Forwarder) UseIDToken(audience string) {
-	f.tokens = newMetadataTokenSource(audience)
 }
 
 // Submit implements RequestSink. Non-blocking: if the queue is full we drop
@@ -106,28 +99,19 @@ func (f *Forwarder) Shutdown(ctx context.Context) {
 	}
 }
 
+// forward hands the request to each sender in turn; it counts as sent only if
+// all of them accept it.
 func (f *Forwarder) forward(ctx context.Context, captured *http.Request) {
-	out := rewrite(ctx, captured, f.base)
-	if f.tokens != nil {
-		// Replace any captured auth: a prod token is wrong-audience for the lab
-		// and shouldn't leak there. If we can't mint one, drop rather than send
-		// the request unauthenticated (or worse, with the prod credential).
-		out.Header.Del("Authorization")
-		tok, err := f.tokens.Token(ctx)
-		if err != nil {
-			f.failed.Add(1)
+	for _, s := range f.sinks {
+		if err := s.Send(ctx, captured); err != nil {
+			// Log only the first failure: enough to surface a misconfigured target
+			// (bad topic, missing IAM) in Cloud Run logs without spamming at volume.
+			if f.failed.Add(1) == 1 {
+				log.Printf("pillion: delivery failed (later failures are only counted): %v", err)
+			}
 			return
 		}
-		out.Header.Set("Authorization", "Bearer "+tok)
 	}
-	resp, err := f.client.Do(out)
-	if err != nil {
-		f.failed.Add(1)
-		return
-	}
-	// Discard and close so connections are reused; we don't care about the body.
-	_, _ = io.Copy(io.Discard, resp.Body)
-	_ = resp.Body.Close()
 	f.sent.Add(1)
 }
 
@@ -135,12 +119,69 @@ func (f *Forwarder) Dropped() uint64 { return f.dropped.Load() }
 func (f *Forwarder) Sent() uint64    { return f.sent.Load() }
 func (f *Forwarder) Failed() uint64  { return f.failed.Load() }
 
+// httpReplayer sends captured requests to the lab target over HTTP and
+// discards the responses.
+type httpReplayer struct {
+	base   *url.URL
+	client *http.Client
+	tokens tokenSource // optional: when set, replays carry a minted bearer token
+}
+
+// newHTTPReplayer targets labURL. If audience is set, every replay carries a
+// Google identity token minted for it (the lab's URL) from the metadata server,
+// and any Authorization captured from prod is replaced — it's wrong-audience
+// for the lab and must not leak there. The lab's IAM must grant this
+// instance's service account roles/run.invoker.
+func newHTTPReplayer(labURL, audience string) *httpReplayer {
+	base, err := url.Parse(labURL)
+	if err != nil {
+		panic("invalid LAB_URL: " + err.Error())
+	}
+	h := &httpReplayer{base: base, client: newHTTPClient(10 * time.Second)}
+	if audience != "" {
+		h.tokens = newMetadataTokenSource(audience)
+	}
+	return h
+}
+
+func (h *httpReplayer) Send(ctx context.Context, captured *http.Request) error {
+	out := rewrite(ctx, captured, h.base)
+	if h.tokens != nil {
+		// Replace any captured auth: a prod token is wrong-audience for the lab
+		// and shouldn't leak there. If we can't mint one, drop rather than send
+		// the request unauthenticated (or worse, with the prod credential).
+		out.Header.Del("Authorization")
+		tok, err := h.tokens.Token(ctx)
+		if err != nil {
+			return err
+		}
+		out.Header.Set("Authorization", "Bearer "+tok)
+	}
+	resp, err := h.client.Do(out)
+	if err != nil {
+		return err
+	}
+	// Discard and close so connections are reused; we don't care about the body.
+	_, _ = io.Copy(io.Discard, resp.Body)
+	_ = resp.Body.Close()
+	return nil
+}
+
+// newHTTPClient returns a client that keeps up to 64 connections per host warm.
+// Go's default is 2, which with 8+ concurrent workers means most requests pay
+// for a fresh TLS handshake. Raise it along with FORWARD_WORKERS past 64.
+func newHTTPClient(timeout time.Duration) *http.Client {
+	t := http.DefaultTransport.(*http.Transport).Clone()
+	t.MaxIdleConnsPerHost = 64
+	return &http.Client{Timeout: timeout, Transport: t}
+}
+
 // rewrite builds an outbound request to the lab target from a captured one,
 // preserving method, path, query, headers, and body, while fixing host/scheme
 // and stripping hop-by-hop headers. Pure function => directly unit-testable.
 //
-// Auth: when LAB_AUDIENCE is set, forward() replaces Authorization with a
-// minted ID token for the lab (see UseIDToken). Cookies and any other captured
+// Auth: when LAB_AUDIENCE is set, httpReplayer.Send replaces Authorization
+// with a minted ID token for the lab. Cookies and any other captured
 // credentials are still forwarded as-is — strip them here if they shouldn't
 // reach the lab.
 func rewrite(ctx context.Context, in *http.Request, base *url.URL) *http.Request {
@@ -155,9 +196,11 @@ func rewrite(ctx context.Context, in *http.Request, base *url.URL) *http.Request
 
 	var body io.Reader
 	if in.Body != nil {
-		// in.Body was already buffered by extractRequests; read it out so the
-		// captured request stays reusable if a caller retries.
+		// in.Body was already buffered by extractRequests; read it out and put a
+		// fresh reader back so the captured request stays usable by the next
+		// sender.
 		b, _ := io.ReadAll(in.Body)
+		in.Body = io.NopCloser(bytes.NewReader(b))
 		body = bytes.NewReader(b)
 	}
 

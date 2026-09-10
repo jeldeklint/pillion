@@ -96,7 +96,7 @@ func TestForwarder_DeliversToLab(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	f := NewForwarder(srv.URL, 16, 4)
+	f := NewForwarder(16, 4, newHTTPReplayer(srv.URL, ""))
 	ctx, cancel := context.WithCancel(context.Background())
 	f.Start(ctx)
 
@@ -132,7 +132,7 @@ func TestForwarder_DropsOnOverflow(t *testing.T) {
 	defer close(release)
 
 	// Tiny queue + single worker so overflow is easy to force.
-	f := NewForwarder(srv.URL, 2, 1)
+	f := NewForwarder(2, 1, newHTTPReplayer(srv.URL, ""))
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	f.Start(ctx)
@@ -163,7 +163,7 @@ func TestForwarder_ConcurrentSubmit(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
 	defer srv.Close()
 
-	f := NewForwarder(srv.URL, 256, 8)
+	f := NewForwarder(256, 8, newHTTPReplayer(srv.URL, ""))
 	ctx, cancel := context.WithCancel(context.Background())
 	f.Start(ctx)
 
@@ -201,8 +201,9 @@ func TestForwarder_AttachesIDToken(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	f := NewForwarder(srv.URL, 16, 1)
-	f.tokens = fakeTokenSource{tok: "tok-123"}
+	lab := newHTTPReplayer(srv.URL, "")
+	lab.tokens = fakeTokenSource{tok: "tok-123"}
+	f := NewForwarder(16, 1, lab)
 	ctx, cancel := context.WithCancel(context.Background())
 	f.Start(ctx)
 
@@ -229,8 +230,9 @@ func TestForwarder_TokenErrorDropsRequest(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	f := NewForwarder(srv.URL, 16, 1)
-	f.tokens = fakeTokenSource{err: errors.New("metadata unavailable")}
+	lab := newHTTPReplayer(srv.URL, "")
+	lab.tokens = fakeTokenSource{err: errors.New("metadata unavailable")}
+	f := NewForwarder(16, 1, lab)
 	ctx, cancel := context.WithCancel(context.Background())
 	f.Start(ctx)
 

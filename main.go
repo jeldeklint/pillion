@@ -1,6 +1,7 @@
 // Command pillion is a Cloud Run sidecar that passively captures HTTP/1.1
 // requests on the shared network namespace and replays them (fire-and-forget)
-// to a lab target. It rides along with the app and repeats the trip.
+// to a lab target and/or a Pub/Sub topic. It rides along with the app and
+// repeats the trip.
 //
 // Live shadow, requests only, drop-on-overflow.
 //
@@ -13,6 +14,7 @@ import (
 	"os"
 	"os/signal"
 	"strconv"
+	"strings"
 	"syscall"
 	"time"
 
@@ -24,9 +26,10 @@ import (
 
 // captureReadTimeout bounds how long a single libpcap read blocks. It must be
 // finite (not pcap.BlockForever) so the handle's mutex is released periodically
-// and Close() can't deadlock on shutdown. It also caps how long the capture
-// goroutine takes to notice Close(); 1s is well inside any shutdown grace.
-const captureReadTimeout = time.Second
+// and Close() can't deadlock on shutdown. It is also the batching interval:
+// the kernel hands packets over in bursts of up to this long, so it caps both
+// replay latency and how much captured traffic is lost unread on SIGTERM.
+const captureReadTimeout = 100 * time.Millisecond
 
 // Config is read from env so the sidecar is drop-in via Cloud Run env vars.
 type Config struct {
@@ -35,6 +38,8 @@ type Config struct {
 	SnapLen   int32         // must exceed largest request body
 	LabURL    string        // base URL of lab target, e.g. "https://lab.example.com"
 	LabAud    string        // if set, replays carry a GCP ID token for this audience
+	Topic     string        // if set, publish each captured request here as raw HTTP/1.1 bytes
+	Emulator  string        // host:port of a local Pub/Sub emulator (plaintext, no auth); local testing only
 	QueueSize int           // bounded forward queue; full => drop
 	Workers   int           // concurrent forwarders
 	FlushIdle time.Duration // flush half-open/idle flows older than this
@@ -47,6 +52,8 @@ func configFromEnv() Config {
 		SnapLen:   int32(envIntOr("PCAP_SNAPLEN", 262144)),
 		LabURL:    envOr("LAB_URL", ""),
 		LabAud:    envOr("LAB_AUDIENCE", ""),
+		Topic:     envOr("PUBSUB_TOPIC", ""),
+		Emulator:  envOr("PUBSUB_EMULATOR_HOST", ""),
 		QueueSize: envIntOr("FORWARD_QUEUE", 1024),
 		Workers:   envIntOr("FORWARD_WORKERS", 8),
 		FlushIdle: time.Duration(envIntOr("FLUSH_IDLE_SECS", 30)) * time.Second,
@@ -55,18 +62,30 @@ func configFromEnv() Config {
 
 func main() {
 	cfg := configFromEnv()
-	if cfg.LabURL == "" {
-		log.Fatal("LAB_URL is required")
+	var sinks []sender
+	if cfg.LabURL != "" {
+		sinks = append(sinks, newHTTPReplayer(cfg.LabURL, cfg.LabAud))
+	}
+	if cfg.Topic != "" {
+		if !strings.Contains(cfg.Topic, "/topics/") {
+			log.Fatal("PUBSUB_TOPIC must be projects/<project>/topics/<topic>")
+		}
+		sinks = append(sinks, newPubsubPublisher(cfg.Topic, cfg.Emulator))
+	}
+	if len(sinks) == 0 {
+		log.Fatal("set LAB_URL and/or PUBSUB_TOPIC")
 	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT)
 	defer stop()
 
-	fwd := NewForwarder(cfg.LabURL, cfg.QueueSize, cfg.Workers)
-	if cfg.LabAud != "" {
-		fwd.UseIDToken(cfg.LabAud)
-	}
-	fwd.Start(ctx)
+	// Workers get their own context: the signal context is cancelled the moment
+	// SIGTERM lands, which would fail every in-flight and queued request with
+	// "context canceled" and make the drain below pointless.
+	workCtx, stopWork := context.WithCancel(context.Background())
+	defer stopWork()
+	fwd := NewForwarder(cfg.QueueSize, cfg.Workers, sinks...)
+	fwd.Start(workCtx)
 
 	if err := runCapture(ctx, cfg, fwd); err != nil {
 		log.Printf("capture stopped: %v", err)
@@ -77,6 +96,7 @@ func main() {
 	drainCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
 	fwd.Shutdown(drainCtx)
+	stopWork()
 
 	log.Printf("pillion: shut down (sent=%d failed=%d dropped=%d)",
 		fwd.Sent(), fwd.Failed(), fwd.Dropped())
@@ -102,8 +122,18 @@ func runCapture(ctx context.Context, cfg Config, fwd *Forwarder) error {
 			return err
 		}
 	}
+	log.Printf("pillion: capturing %s (%q) -> %d sink(s), %d workers, queue %d",
+		cfg.Iface, cfg.BPF, len(fwd.sinks), fwd.workers, cap(fwd.queue))
 
 	factory := NewHTTPStreamFactory(fwd)
+	defer func() {
+		// Kernel-side drops are the one loss the counters above can't see: a
+		// dropped packet costs the whole rest of that connection.
+		if st, err := handle.Stats(); err == nil {
+			log.Printf("pillion: capture stats: packets received=%d dropped_by_kernel=%d, connections abandoned after loss=%d",
+				st.PacketsReceived, st.PacketsDropped, factory.Gaps())
+		}
+	}()
 	pool := reassembly.NewStreamPool(factory)
 	asm := reassembly.NewAssembler(pool)
 
