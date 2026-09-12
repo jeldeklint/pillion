@@ -77,22 +77,23 @@ No local Docker needed — Cloud Build compiles and pushes on Google's
 infrastructure (which is amd64, so no architecture juggling):
 
 ```sh
-PROJECT_ID=my-gcp-project          # your GCP project id
-IMAGE=eu.gcr.io/$PROJECT_ID/pillion
-TAG=$(git rev-parse --short HEAD)  # or just "latest"
+PROJECT_ID=my-gcp-project          # the project that runs the Cloud Run service
+IMAGE=europe-west1-docker.pkg.dev/$PROJECT_ID/images/pillion   # an Artifact Registry Docker repo
+TAG=$(git rev-parse HEAD)          # or just "latest"
 
 gcloud builds submit --project=$PROJECT_ID --tag "$IMAGE:$TAG" .
 ```
 
-That's it — the pushed image URI is `eu.gcr.io/$PROJECT_ID/pillion:$TAG`. Use it
-as the `--image` for the pillion container in the deploy commands below. Cloud
-Build reads the `Dockerfile` and uploads the context per
-[.gcloudignore](.gcloudignore).
+That's it — the pushed image URI is `$IMAGE:$TAG`. Use it as the `--image` for
+the pillion container in the deploy commands below. Cloud Build reads the
+`Dockerfile` and uploads the context per [.gcloudignore](.gcloudignore).
+Building into the same project as the service lets Cloud Run pull the image
+without any extra IAM.
 
 ### Alternative: build locally with Docker (x86 hosts)
 
 ```sh
-gcloud auth configure-docker eu.gcr.io      # one-time auth to the EU registry
+gcloud auth configure-docker europe-west1-docker.pkg.dev   # one-time registry auth
 docker build -t "$IMAGE:$TAG" .
 docker push "$IMAGE:$TAG"
 ```
@@ -102,11 +103,6 @@ docker push "$IMAGE:$TAG"
 > toolchain under QEMU, which segfaults compiling libpcap/`net`. There's no clean
 > single-Dockerfile fix that also works on Cloud Build's (non-BuildKit) builder,
 > so the recommended path above sidesteps the whole problem.
->
-> `eu.gcr.io` is the EU Container Registry host. If your org has moved to
-> Artifact Registry, the only change is the image prefix, e.g.
-> `europe-docker.pkg.dev/$PROJECT_ID/<repo>/pillion` (and, for the local path,
-> `gcloud auth configure-docker europe-docker.pkg.dev`).
 
 ## Deploy
 
