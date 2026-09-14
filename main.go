@@ -13,6 +13,8 @@ import (
 	"log"
 	"os"
 	"os/signal"
+	"runtime"
+	"runtime/debug"
 	"strconv"
 	"strings"
 	"syscall"
@@ -56,11 +58,12 @@ func configFromEnv() Config {
 		Emulator:  envOr("PUBSUB_EMULATOR_HOST", ""),
 		QueueSize: envIntOr("FORWARD_QUEUE", 1024),
 		Workers:   envIntOr("FORWARD_WORKERS", 8),
-		FlushIdle: time.Duration(envIntOr("FLUSH_IDLE_SECS", 30)) * time.Second,
+		FlushIdle: time.Duration(envIntOr("FLUSH_IDLE_SECS", 10)) * time.Second,
 	}
 }
 
 func main() {
+	setMemoryLimit()
 	cfg := configFromEnv()
 	var sinks []sender
 	if cfg.LabURL != "" {
@@ -126,14 +129,22 @@ func runCapture(ctx context.Context, cfg Config, fwd *Forwarder) error {
 		cfg.Iface, cfg.BPF, len(fwd.sinks), fwd.workers, cap(fwd.queue))
 
 	factory := NewHTTPStreamFactory(fwd)
-	defer func() {
-		// Kernel-side drops are the one loss the counters above can't see: a
-		// dropped packet costs the whole rest of that connection.
+	var undecodable uint64
+	// One line a minute (and one at shutdown) is what tells an operator on
+	// Cloud Run whether pillion is capturing, keeping up, and staying within
+	// memory. Kernel-side drops are the loss the forwarder's counters can't
+	// see: a dropped packet costs the rest of that connection.
+	logStats := func(label string) {
+		recv, kdrop := -1, -1
 		if st, err := handle.Stats(); err == nil {
-			log.Printf("pillion: capture stats: packets received=%d dropped_by_kernel=%d, connections abandoned after loss=%d",
-				st.PacketsReceived, st.PacketsDropped, factory.Gaps())
+			recv, kdrop = st.PacketsReceived, st.PacketsDropped
 		}
-	}()
+		var ms runtime.MemStats
+		runtime.ReadMemStats(&ms)
+		log.Printf("pillion: %s: sent=%d failed=%d dropped=%d | packets received=%d dropped_by_kernel=%d undecodable=%d | connections abandoned after loss=%d | goroutines=%d heap=%dMiB",
+			label, fwd.Sent(), fwd.Failed(), fwd.Dropped(), recv, kdrop, undecodable, factory.Gaps(), runtime.NumGoroutine(), ms.HeapInuse>>20)
+	}
+	defer logStats("capture stats")
 	pool := reassembly.NewStreamPool(factory)
 	asm := reassembly.NewAssembler(pool)
 
@@ -141,6 +152,8 @@ func runCapture(ctx context.Context, cfg Config, fwd *Forwarder) error {
 	packets := src.Packets()
 	ticker := time.NewTicker(cfg.FlushIdle)
 	defer ticker.Stop()
+	stats := time.NewTicker(time.Minute)
+	defer stats.Stop()
 
 	for {
 		select {
@@ -150,6 +163,8 @@ func runCapture(ctx context.Context, cfg Config, fwd *Forwarder) error {
 		case <-ticker.C:
 			// Surface stuck/idle flows and bound assembler memory.
 			asm.FlushCloseOlderThan(time.Now().Add(-cfg.FlushIdle))
+		case <-stats.C:
+			logStats("stats")
 		case pkt, ok := <-packets:
 			if !ok {
 				asm.FlushAll()
@@ -157,6 +172,11 @@ func runCapture(ctx context.Context, cfg Config, fwd *Forwarder) error {
 			}
 			tcp, ok := pkt.TransportLayer().(*layers.TCP)
 			if !ok {
+				// With a "tcp port N" filter everything should decode; what
+				// doesn't is a segment the assembler never sees, i.e. a gap.
+				if undecodable++; undecodable == 1 {
+					log.Printf("pillion: first undecodable packet (later ones only counted): %d bytes, %v", len(pkt.Data()), pkt.ErrorLayer())
+				}
 				continue
 			}
 			net := pkt.NetworkLayer()
@@ -178,6 +198,30 @@ type assemblerCtx struct{ ts time.Time }
 
 func (a *assemblerCtx) GetCaptureInfo() gopacket.CaptureInfo {
 	return gopacket.CaptureInfo{Timestamp: a.ts}
+}
+
+// setMemoryLimit tells the Go GC about the container's memory limit so the
+// heap is collected well before the kernel OOM-kills the sidecar; by default
+// Go lets the heap reach twice the live size, which on a 256 MiB container is
+// the difference between running and "Container terminated on signal 9". A
+// GOMEMLIMIT in the environment takes precedence.
+func setMemoryLimit() {
+	if os.Getenv("GOMEMLIMIT") != "" {
+		return
+	}
+	for _, f := range []string{"/sys/fs/cgroup/memory.max", "/sys/fs/cgroup/memory/memory.limit_in_bytes"} {
+		b, err := os.ReadFile(f)
+		if err != nil {
+			continue
+		}
+		n, err := strconv.ParseInt(strings.TrimSpace(string(b)), 10, 64)
+		if err != nil || n <= 0 || n > 1<<50 { // "max" or an absurd value = unlimited
+			return
+		}
+		debug.SetMemoryLimit(n / 10 * 9)
+		log.Printf("pillion: container memory limit %d MiB; GC limit set to 90%% of it", n>>20)
+		return
+	}
 }
 
 func envOr(k, d string) string {

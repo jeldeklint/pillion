@@ -55,7 +55,7 @@ All config is via environment variables so the sidecar is drop-in:
 | `PCAP_SNAPLEN` | `262144` | Capture snap length; must exceed your largest request body. |
 | `FORWARD_QUEUE` | `1024` | Bounded forward queue size; full ⇒ drop. |
 | `FORWARD_WORKERS` | `8` | Concurrent forwarders. Throughput is bounded by workers ÷ target latency; see [Sizing](#publishing-to-pubsub). |
-| `FLUSH_IDLE_SECS` | `30` | Flush half-open/idle flows older than this. |
+| `FLUSH_IDLE_SECS` | `10` | Flush half-open/idle flows older than this. Also bounds how long a closed connection's leftovers linger in memory, so keep it short; an idle keep-alive connection that gets flushed is simply picked up again at its next request. |
 
 ## Build, test, run
 
@@ -267,10 +267,14 @@ headers and body, byte-for-byte.
   the captured `Authorization`. Without `LAB_AUDIENCE`, headers (including
   `Cookie` and any `Authorization`) are forwarded as-is; strip them in
   `rewrite()` if you don't want prod creds reaching the lab.
-- **Packet loss costs the connection.** If the kernel drops packets (see the
-  `capture stats` line logged at shutdown), the affected connection can't be
-  parsed past the gap and is skipped until it's recycled. Likewise a keep-alive
-  connection joined mid-message at startup.
+- **Packet loss costs the connection.** If the kernel drops packets, the
+  affected connection can't be parsed past the gap and is skipped until it's
+  recycled. Likewise a keep-alive connection joined mid-message at startup.
+- **Watch the `stats` line.** Once a minute (and at shutdown) pillion logs
+  sent/failed/dropped, packets received and dropped by the kernel, connections
+  abandoned after loss, goroutines and heap. Memory is bounded by design (the
+  response side of every connection is discarded, and Go's GC is told the
+  container's limit), so a climbing heap or goroutine count there is a bug.
 - **Lossy by design.** Drops are counted (`Dropped()` / `Sent()` / `Failed()`)
   but not yet exported to Cloud Monitoring. Only the first delivery failure is
   logged, so a misconfigured target (bad topic, missing IAM) still shows up in

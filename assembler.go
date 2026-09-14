@@ -14,13 +14,14 @@ import (
 
 // httpStreamFactory creates one stream per TCP connection. gopacket's
 // reassembly delivers both directions of a connection to the same Stream, so
-// each direction gets its own reader and parser goroutine. Capture may start
-// mid-connection, so we don't try to work out which direction is
-// client->server: both are parsed as request streams, and the response side
-// fails to parse on its first bytes and is discarded.
+// each direction gets its own reader and parser goroutine, created when its
+// first bytes arrive. Capture may start mid-connection, so we don't try to
+// work out which direction is client->server: both are parsed as request
+// streams, and the response side fails to parse on its first bytes and is
+// discarded from then on.
 type httpStreamFactory struct {
 	sink RequestSink
-	gaps atomic.Uint64 // connections abandoned after packet loss
+	gaps atomic.Uint64 // connection directions abandoned after packet loss
 }
 
 // RequestSink receives fully-parsed requests with bodies already buffered.
@@ -38,67 +39,107 @@ func NewHTTPStreamFactory(sink RequestSink) *httpStreamFactory {
 func (f *httpStreamFactory) Gaps() uint64 { return f.gaps.Load() }
 
 func (f *httpStreamFactory) New(_, _ gopacket.Flow, _ *layers.TCP, _ reassembly.AssemblerContext) reassembly.Stream {
-	s := &httpStream{gaps: &f.gaps}
-	for i := range s.dirs {
-		s.dirs[i] = newStreamReader()
-		// Parsing runs in its own goroutine so a slow parse never stalls the
-		// assembler. The reader blocks until packet payloads arrive.
-		go parse(s.dirs[i], f.sink)
-	}
-	return s
+	return &httpStream{sink: f.sink, gaps: &f.gaps}
 }
 
 // parse runs the request parser over one direction of a connection and tells
 // the reader when it stops, so later feeds are discarded instead of buffered.
+// It also frees whatever it left unread: on the response side that is the
+// rest of the first response, and if the connection was closed under it,
+// nobody else will.
 func parse(r *streamReader, sink RequestSink) {
-	defer close(r.quit)
 	extractRequests(r, sink)
+	close(r.quit)
+	r.drain()
 }
 
 // httpStream bridges reassembled TCP payloads into one io.Reader per
-// direction for the HTTP parser to consume.
+// direction for the HTTP parser to consume. Readers and their parser
+// goroutines are created on a direction's first bytes and dropped as soon as
+// the direction is dead, so a connection lingering in the assembler's pool
+// (gopacket keeps a closed one around until both sides have ended or the idle
+// flush, and even makes a stream for the stray final ACK) costs two booleans,
+// not buffers.
 type httpStream struct {
-	dirs [2]*streamReader
+	sink RequestSink
 	gaps *atomic.Uint64
+	dirs [2]*streamReader // indexed by dirIndex; nil before the first bytes and after death
+	dead [2]bool          // parser gone: response side, gap, or connection ended
 }
 
-func (s *httpStream) reader(dir reassembly.TCPFlowDirection) *streamReader {
+func dirIndex(dir reassembly.TCPFlowDirection) int {
 	if dir == reassembly.TCPDirClientToServer {
-		return s.dirs[0]
+		return 0
 	}
-	return s.dirs[1]
+	return 1
 }
 
-func (s *httpStream) Accept(_ *layers.TCP, _ gopacket.CaptureInfo, _ reassembly.TCPFlowDirection, _ reassembly.Sequence, _ *bool, _ reassembly.AssemblerContext) bool {
-	return true
+// Accept lets the assembler do its full job for a direction someone is still
+// parsing. Once that direction is dead nobody wants the bytes, so only
+// in-order segments are accepted: they are delivered and dropped, and the FIN
+// among them still completes the connection. Anything out of order is refused
+// outright, otherwise a single lost packet makes the assembler queue every
+// later segment of that direction in pages until the idle flush — under load,
+// most of the traffic on the wire.
+func (s *httpStream) Accept(tcp *layers.TCP, _ gopacket.CaptureInfo, dir reassembly.TCPFlowDirection, nextSeq reassembly.Sequence, _ *bool, _ reassembly.AssemblerContext) bool {
+	if !s.dead[dirIndex(dir)] {
+		return true
+	}
+	return nextSeq < 0 || nextSeq.Difference(reassembly.Sequence(tcp.Seq)) <= 0
 }
 
 func (s *httpStream) ReassembledSG(sg reassembly.ScatterGather, _ reassembly.AssemblerContext) {
-	dir, _, _, skip := sg.Info()
-	r := s.reader(dir)
-	if skip > 0 {
+	dir, _, end, skip := sg.Info()
+	i := dirIndex(dir)
+	switch {
+	case s.dead[i]:
+		// Delivered only so the connection can complete; nobody reads it.
+	case skip > 0:
 		// Bytes were lost (packet drop under load). What follows starts
 		// mid-message and the parser can't resync, so abandon this direction
 		// rather than risk parsing body bytes as a request. skip == -1 means we
 		// joined the connection mid-stream (no SYN seen); an idle keep-alive
 		// connection resumes at a request boundary, so that is worth parsing.
-		if !r.dead {
-			s.gaps.Add(1)
-			r.close()
+		s.gaps.Add(1)
+		s.kill(i)
+	default:
+		if length, _ := sg.Lengths(); length > 0 {
+			if s.dirs[i] == nil {
+				s.dirs[i] = newStreamReader()
+				// Parsing runs in its own goroutine so a slow parse never
+				// stalls the assembler. The reader blocks until bytes arrive.
+				go parse(s.dirs[i], s.sink)
+			}
+			s.dirs[i].feed(sg.Fetch(length))
+			if s.dirs[i].dead {
+				s.kill(i) // the parser has quit: it was the response side
+			}
 		}
-		return
 	}
-	length, _ := sg.Lengths()
-	if length == 0 {
-		return
+	if end {
+		// FIN or RST in either direction: no more requests are coming and the
+		// response side is ignored anyway. Release both parsers now instead of
+		// when (or if) the other side also ends — after a one-sided RST it never
+		// does, and the connection sits in the pool until the idle flush.
+		s.kill(0)
+		s.kill(1)
 	}
-	r.feed(sg.Fetch(length))
+}
+
+// kill ends a direction: a live parser drains what's buffered and exits, and
+// the stream forgets the reader so none of its bytes stay reachable while the
+// connection lingers.
+func (s *httpStream) kill(i int) {
+	if r := s.dirs[i]; r != nil {
+		r.close()
+		s.dirs[i] = nil
+	}
+	s.dead[i] = true
 }
 
 func (s *httpStream) ReassemblyComplete(_ reassembly.AssemblerContext) bool {
-	for _, r := range s.dirs {
-		r.close()
-	}
+	s.kill(0)
+	s.kill(1)
 	return true // remove from pool
 }
 
