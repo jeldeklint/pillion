@@ -293,7 +293,8 @@ forwarder, same stats line.
 
 [deploy.sh](deploy.sh) does all of the below in one idempotent go — topic,
 relay, IAM, push subscription, sidecar — from a handful of env vars; its header
-lists them, and `DRY_RUN=1` prints the changes first:
+lists them, `DRY_RUN=1` prints the changes first, and `./deploy.sh down` removes
+everything it created (the image stays):
 
 ```sh
 PROJECT_ID=<PROJECT_ID> SERVICE=<SERVICE_NAME> LAB_URL=https://lab.example.com \
@@ -309,7 +310,7 @@ gcloud pubsub topics create shadow --project=<PROJECT_ID>
 # 2. The relay: pillion in push mode, IAM-gated, same-project ingress only
 gcloud run deploy pillion-relay --project=<PROJECT_ID> --region=<REGION> \
   --image=<PILLION_IMAGE_URI> --port=8080 --no-allow-unauthenticated --ingress=internal \
-  --cpu=0.5 --memory=256Mi --max-instances=3 \
+  --no-cpu-throttling --cpu=1 --memory=512Mi --max-instances=3 \
   --set-env-vars="PUSH_LISTEN=:8080,LAB_URL=https://lab.example.com,FORWARD_WORKERS=32" \
   --set-secrets=LAB_HEADERS=pillion-lab-headers:latest
 
@@ -329,7 +330,10 @@ gcloud pubsub subscriptions create shadow-relay --project=<PROJECT_ID> --topic=s
 
 Every delivery is acknowledged as soon as it's queued, so the relay keeps
 pillion's lossy contract rather than letting Pub/Sub retry into a lab that is
-down. Pub/Sub is at-least-once, so the lab will occasionally see a request
+down. That also means the replay itself happens after the push request has
+been answered, which is why the relay needs `--no-cpu-throttling`: with
+request-only CPU, Cloud Run stalls those background workers between pushes and
+replays time out. Always-allocated CPU requires at least 1 vCPU and 512 MiB. Pub/Sub is at-least-once, so the lab will occasionally see a request
 twice. Relay throughput follows the same [sizing](#publishing-to-pubsub) rule;
 Cloud Run adds instances on top.
 
