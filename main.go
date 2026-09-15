@@ -40,6 +40,7 @@ type Config struct {
 	SnapLen   int32         // must exceed largest request body
 	LabURL    string        // base URL of lab target, e.g. "https://lab.example.com"
 	LabAud    string        // if set, replays carry a GCP ID token for this audience
+	LabHdrs   string        // LAB_HEADERS: header lines set on every HTTP replay
 	Topic     string        // if set, publish each captured request here as raw HTTP/1.1 bytes
 	Emulator  string        // host:port of a local Pub/Sub emulator (plaintext, no auth); local testing only
 	QueueSize int           // bounded forward queue; full => drop
@@ -54,6 +55,7 @@ func configFromEnv() Config {
 		SnapLen:   int32(envIntOr("PCAP_SNAPLEN", 262144)),
 		LabURL:    envOr("LAB_URL", ""),
 		LabAud:    envOr("LAB_AUDIENCE", ""),
+		LabHdrs:   envOr("LAB_HEADERS", ""),
 		Topic:     envOr("PUBSUB_TOPIC", ""),
 		Emulator:  envOr("PUBSUB_EMULATOR_HOST", ""),
 		QueueSize: envIntOr("FORWARD_QUEUE", 1024),
@@ -67,7 +69,12 @@ func main() {
 	cfg := configFromEnv()
 	var sinks []sender
 	if cfg.LabURL != "" {
-		sinks = append(sinks, newHTTPReplayer(cfg.LabURL, cfg.LabAud))
+		lab := newHTTPReplayer(cfg.LabURL, cfg.LabAud)
+		var err error
+		if lab.extra, err = parseHeaders(cfg.LabHdrs); err != nil {
+			log.Fatalf("LAB_HEADERS: %v (expected header lines like \"Name: value\", one per line)", err)
+		}
+		sinks = append(sinks, lab)
 	}
 	if cfg.Topic != "" {
 		if !strings.Contains(cfg.Topic, "/topics/") {

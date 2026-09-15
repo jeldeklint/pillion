@@ -1,11 +1,13 @@
 package main
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"io"
 	"log"
 	"net/http"
+	"net/textproto"
 	"net/url"
 	"strings"
 	"sync"
@@ -125,6 +127,7 @@ type httpReplayer struct {
 	base   *url.URL
 	client *http.Client
 	tokens tokenSource // optional: when set, replays carry a minted bearer token
+	extra  http.Header // optional (LAB_HEADERS): set on every replay, overriding captured ones
 }
 
 // newHTTPReplayer targets labURL. If audience is set, every replay carries a
@@ -146,6 +149,9 @@ func newHTTPReplayer(labURL, audience string) *httpReplayer {
 
 func (h *httpReplayer) Send(ctx context.Context, captured *http.Request) error {
 	out := rewrite(ctx, captured, h.base)
+	for k, vv := range h.extra {
+		out.Header[k] = append([]string(nil), vv...)
+	}
 	if h.tokens != nil {
 		// Replace any captured auth: a prod token is wrong-audience for the lab
 		// and shouldn't leak there. If we can't mint one, drop rather than send
@@ -165,6 +171,20 @@ func (h *httpReplayer) Send(ctx context.Context, captured *http.Request) error {
 	_, _ = io.Copy(io.Discard, resp.Body)
 	_ = resp.Body.Close()
 	return nil
+}
+
+// parseHeaders reads LAB_HEADERS: header lines exactly as they would appear on
+// the wire ("Name: value"), one per line. Blank input means no extra headers.
+func parseHeaders(s string) (http.Header, error) {
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return nil, nil
+	}
+	h, err := textproto.NewReader(bufio.NewReader(strings.NewReader(s + "\r\n\r\n"))).ReadMIMEHeader()
+	if err != nil {
+		return nil, err
+	}
+	return http.Header(h), nil
 }
 
 // newHTTPClient returns a client that keeps up to 64 connections per host warm.

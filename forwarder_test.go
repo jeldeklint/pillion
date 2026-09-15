@@ -265,3 +265,40 @@ func TestSingleJoin(t *testing.T) {
 		}
 	}
 }
+
+// LAB_HEADERS are set on every replay and override a captured header of the
+// same name, e.g. a token the lab's edge requires.
+func TestHTTPReplayer_SetsExtraHeaders(t *testing.T) {
+	var got atomic.Value
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		got.Store(r.Header.Get("bn-token") + "|" + r.Header.Get("X-Shadow"))
+	}))
+	defer srv.Close()
+
+	lab := newHTTPReplayer(srv.URL, "")
+	var err error
+	if lab.extra, err = parseHeaders("bn-token: lab-secret\nX-Shadow: 1"); err != nil {
+		t.Fatal(err)
+	}
+	req := mustReq(t, "GET", "http://prod/x", "")
+	req.Header.Set("bn-token", "prod-value") // must be replaced, not appended to
+	if err := lab.Send(context.Background(), req); err != nil {
+		t.Fatal(err)
+	}
+	if got.Load() != "lab-secret|1" {
+		t.Errorf("headers at lab: got %v, want lab-secret|1", got.Load())
+	}
+}
+
+func TestParseHeaders(t *testing.T) {
+	if h, err := parseHeaders("  \n"); err != nil || h != nil {
+		t.Errorf("blank: got %v, %v", h, err)
+	}
+	h, err := parseHeaders("A: 1\nbn-token: two words \n")
+	if err != nil || h.Get("a") != "1" || h.Get("BN-TOKEN") != "two words" {
+		t.Errorf("got %v, %v", h, err)
+	}
+	if _, err := parseHeaders("no colon here"); err == nil {
+		t.Error("malformed line must be an error")
+	}
+}

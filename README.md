@@ -48,6 +48,7 @@ All config is via environment variables so the sidecar is drop-in:
 |-----|---------|---------|
 | `LAB_URL` | *(unset)* | Base URL of the HTTP replay target, e.g. `https://lab.example.com`. At least one of `LAB_URL` / `PUBSUB_TOPIC` must be set. |
 | `LAB_AUDIENCE` | *(unset)* | If set, replays carry a Google ID token minted for this audience (the lab's URL). Needed when the lab is an authenticated Cloud Run service. See [Authenticated lab targets](#authenticated-lab-targets). |
+| `LAB_HEADERS` | *(unset)* | Header lines (`Name: value`, one per line) set on every HTTP replay, overriding captured headers of the same name. For a token the lab's edge requires. See [Extra headers on replays](#extra-headers-on-replays). |
 | `PUBSUB_TOPIC` | *(unset)* | If set, each captured request is also published to this topic (`projects/<p>/topics/<t>`) as raw HTTP/1.1 bytes. See [Publishing to Pub/Sub](#publishing-to-pubsub). |
 | `PUBSUB_EMULATOR_HOST` | *(unset)* | `host:port` of a local Pub/Sub emulator. Publishes go there in plaintext with no token, as with the official clients. Local testing only. |
 | `PCAP_IFACE` | `any` | Interface to capture on. `any` (libpcap's all-interfaces pseudo-device) is the right choice on Cloud Run, which has no `eth0`. |
@@ -194,6 +195,25 @@ is the same as `LAB_URL`. `<RUNTIME_SA>` is the service account the pillion
 sidecar runs as (the service's runtime SA); find it with
 `gcloud run services describe <SERVICE_NAME> --format='value(spec.template.spec.serviceAccountName)'`.
 
+### Extra headers on replays
+
+If the lab sits behind an edge that wants a token of its own, set `LAB_HEADERS`
+to the header line(s) to add to every replay, exactly as they'd appear on the
+wire, one per line. They override a captured header of the same name;
+`LAB_AUDIENCE` still wins for `Authorization`. Keep the token out of the service
+config by backing the variable with a Secret Manager secret whose payload is
+the header line:
+
+```sh
+printf 'bn-token: %s' "$TOKEN" | gcloud secrets create pillion-lab-headers \
+  --project=<PROJECT_ID> --data-file=-
+gcloud run services update <SERVICE_NAME> --project=<PROJECT_ID> --region=<REGION> \
+  --container=pillion --set-secrets=LAB_HEADERS=pillion-lab-headers:latest
+```
+
+The runtime SA needs `roles/secretmanager.secretAccessor` on that secret. A
+malformed value fails at startup rather than silently replaying without it.
+
 ### Publishing to Pub/Sub
 
 Set `PUBSUB_TOPIC` to publish every captured request to a topic, instead of or
@@ -266,7 +286,8 @@ headers and body, byte-for-byte.
   [above](#authenticated-lab-targets)) — pillion mints an ID token and replaces
   the captured `Authorization`. Without `LAB_AUDIENCE`, headers (including
   `Cookie` and any `Authorization`) are forwarded as-is; strip them in
-  `rewrite()` if you don't want prod creds reaching the lab.
+  `rewrite()` if you don't want prod creds reaching the lab. A token the lab's
+  own edge requires goes in `LAB_HEADERS`.
 - **Packet loss costs the connection.** If the kernel drops packets, the
   affected connection can't be parsed past the gap and is skipped until it's
   recycled. Likewise a keep-alive connection joined mid-message at startup.
