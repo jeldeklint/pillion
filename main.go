@@ -1,7 +1,9 @@
 // Command pillion is a Cloud Run sidecar that passively captures HTTP/1.1
 // requests on the shared network namespace and replays them (fire-and-forget)
 // to a lab target and/or a Pub/Sub topic. It rides along with the app and
-// repeats the trip.
+// repeats the trip. With PUSH_LISTEN set it instead receives those Pub/Sub
+// messages as push deliveries and replays them, so the leg that needs a route
+// to the lab can run somewhere that has one.
 //
 // Live shadow, requests only, drop-on-overflow.
 //
@@ -43,6 +45,7 @@ type Config struct {
 	LabHdrs   string        // LAB_HEADERS: header lines set on every HTTP replay
 	Topic     string        // if set, publish each captured request here as raw HTTP/1.1 bytes
 	Emulator  string        // host:port of a local Pub/Sub emulator (plaintext, no auth); local testing only
+	PushAddr  string        // PUSH_LISTEN: serve Pub/Sub push deliveries here instead of capturing
 	QueueSize int           // bounded forward queue; full => drop
 	Workers   int           // concurrent forwarders
 	FlushIdle time.Duration // flush half-open/idle flows older than this
@@ -58,6 +61,7 @@ func configFromEnv() Config {
 		LabHdrs:   envOr("LAB_HEADERS", ""),
 		Topic:     envOr("PUBSUB_TOPIC", ""),
 		Emulator:  envOr("PUBSUB_EMULATOR_HOST", ""),
+		PushAddr:  envOr("PUSH_LISTEN", ""),
 		QueueSize: envIntOr("FORWARD_QUEUE", 1024),
 		Workers:   envIntOr("FORWARD_WORKERS", 8),
 		FlushIdle: time.Duration(envIntOr("FLUSH_IDLE_SECS", 10)) * time.Second,
@@ -85,6 +89,9 @@ func main() {
 	if len(sinks) == 0 {
 		log.Fatal("set LAB_URL and/or PUBSUB_TOPIC")
 	}
+	if cfg.PushAddr != "" && cfg.Topic != "" {
+		log.Fatal("PUSH_LISTEN with PUBSUB_TOPIC would republish every message it receives; a relay's sink is LAB_URL")
+	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT)
 	defer stop()
@@ -97,8 +104,14 @@ func main() {
 	fwd := NewForwarder(cfg.QueueSize, cfg.Workers, sinks...)
 	fwd.Start(workCtx)
 
-	if err := runCapture(ctx, cfg, fwd); err != nil {
-		log.Printf("capture stopped: %v", err)
+	var err error
+	if cfg.PushAddr != "" {
+		err = servePush(ctx, cfg.PushAddr, fwd)
+	} else {
+		err = runCapture(ctx, cfg, fwd)
+	}
+	if err != nil {
+		log.Printf("pillion: stopped: %v", err)
 	}
 
 	// Brief drain of in-flight requests on shutdown. Live shadow tolerates loss,

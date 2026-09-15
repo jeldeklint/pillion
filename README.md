@@ -38,6 +38,7 @@ shed load, not back up.
 | [reader.go](reader.go) | `streamReader`, a buffered byte pipe between the reassembler callback and the HTTP parser. Applies backpressure while the parser is alive (libpcap delivers in bursts) and discards once it has quit, so a dead parser can never stall capture. |
 | [forwarder.go](forwarder.go) | `Forwarder`: bounded queue + worker pool, drop-on-overflow, fanning each request out to every configured `sender`. `httpReplayer` is the HTTP sink; its `rewrite()` is a pure function that retargets a captured request at the lab base URL and strips hop-by-hop headers. |
 | [pubsub.go](pubsub.go) | `pubsubPublisher`: the Pub/Sub sink. Publishes each captured request as its raw HTTP/1.1 wire bytes through the REST API, stdlib only. |
+| [push.go](push.go) | `servePush`: the other way in. Receives those messages as Pub/Sub push deliveries and feeds them to the same forwarder, so pillion can relay from a topic to a lab (see [Relaying through Pub/Sub](#relaying-through-pubsub-when-the-sidecar-has-no-way-out)). |
 | [auth.go](auth.go) | Metadata-server token sources: identity tokens for authenticated labs, access tokens for Pub/Sub. |
 
 ## Configuration
@@ -50,6 +51,7 @@ All config is via environment variables so the sidecar is drop-in:
 | `LAB_AUDIENCE` | *(unset)* | If set, replays carry a Google ID token minted for this audience (the lab's URL). Needed when the lab is an authenticated Cloud Run service. See [Authenticated lab targets](#authenticated-lab-targets). |
 | `LAB_HEADERS` | *(unset)* | Header lines (`Name: value`, one per line) set on every HTTP replay, overriding captured headers of the same name. For a token the lab's edge requires. See [Extra headers on replays](#extra-headers-on-replays). |
 | `PUBSUB_TOPIC` | *(unset)* | If set, each captured request is also published to this topic (`projects/<p>/topics/<t>`) as raw HTTP/1.1 bytes. See [Publishing to Pub/Sub](#publishing-to-pubsub). |
+| `PUSH_LISTEN` | *(unset)* | If set (e.g. `:8080`), pillion doesn't capture: it serves Pub/Sub push deliveries on this address and replays the requests inside them to `LAB_URL`. See [Relaying through Pub/Sub](#relaying-through-pubsub-when-the-sidecar-has-no-way-out). |
 | `PUBSUB_EMULATOR_HOST` | *(unset)* | `host:port` of a local Pub/Sub emulator. Publishes go there in plaintext with no token, as with the official clients. Local testing only. |
 | `PCAP_IFACE` | `any` | Interface to capture on. `any` (libpcap's all-interfaces pseudo-device) is the right choice on Cloud Run, which has no `eth0`. |
 | `PCAP_BPF` | `tcp port 8080` | BPF filter; match your app's `containerPort`. |
@@ -108,7 +110,8 @@ docker push "$IMAGE:$TAG"
 ## Deploy
 
 pillion rides along as a sidecar on your Cloud Run service. No manifest file —
-it's all `gcloud` flags.
+it's all `gcloud` flags. (For the Pub/Sub relay layout, [deploy.sh](deploy.sh)
+runs them all; see [Relaying through Pub/Sub](#relaying-through-pubsub-when-the-sidecar-has-no-way-out).)
 
 ### First deploy: add the sidecar
 
@@ -277,6 +280,58 @@ curl -s -X POST localhost:8085/v1/projects/demo/subscriptions/shadow-sub:pull \
 
 The last command prints the captured `POST /api/things HTTP/1.1` request,
 headers and body, byte-for-byte.
+
+### Relaying through Pub/Sub when the sidecar has no way out
+
+A service on Direct VPC egress with `all-traffic` and no Cloud NAT can't reach
+a public lab at all: every replay is a 10 s timeout. It can still reach Pub/Sub
+through Private Google Access. So split the trip: the sidecar publishes with
+`PUBSUB_TOPIC`, and a second pillion, run as its own Cloud Run service with
+plain egress and `PUSH_LISTEN` set, receives the messages as push deliveries
+and replays them to `LAB_URL`, `LAB_HEADERS` and all. Same image, same
+forwarder, same stats line.
+
+[deploy.sh](deploy.sh) does all of the below in one idempotent go — topic,
+relay, IAM, push subscription, sidecar — from a handful of env vars; its header
+lists them, and `DRY_RUN=1` prints the changes first:
+
+```sh
+PROJECT_ID=<PROJECT_ID> SERVICE=<SERVICE_NAME> LAB_URL=https://lab.example.com \
+  LAB_HEADERS_SECRET=pillion-lab-headers ./deploy.sh
+```
+
+Step by step, it is:
+
+```sh
+# 1. Topic; the sidecar publishes to it (see Publishing to Pub/Sub for its IAM)
+gcloud pubsub topics create shadow --project=<PROJECT_ID>
+
+# 2. The relay: pillion in push mode, IAM-gated, same-project ingress only
+gcloud run deploy pillion-relay --project=<PROJECT_ID> --region=<REGION> \
+  --image=<PILLION_IMAGE_URI> --port=8080 --no-allow-unauthenticated --ingress=internal \
+  --cpu=0.5 --memory=256Mi --max-instances=3 \
+  --set-env-vars="PUSH_LISTEN=:8080,LAB_URL=https://lab.example.com,FORWARD_WORKERS=32" \
+  --set-secrets=LAB_HEADERS=pillion-lab-headers:latest
+
+# 3. Let the push subscription call it, and let Pub/Sub mint tokens for that SA
+gcloud run services add-iam-policy-binding pillion-relay --project=<PROJECT_ID> --region=<REGION> \
+  --member="serviceAccount:<RUNTIME_SA>" --role=roles/run.invoker
+gcloud projects add-iam-policy-binding <PROJECT_ID> \
+  --member="serviceAccount:service-<PROJECT_NUMBER>@gcp-sa-pubsub.iam.gserviceaccount.com" \
+  --role=roles/iam.serviceAccountTokenCreator
+
+# 4. The push subscription; keep retention short, stale shadow traffic is worthless
+gcloud pubsub subscriptions create shadow-relay --project=<PROJECT_ID> --topic=shadow \
+  --push-endpoint="$(gcloud run services describe pillion-relay --project=<PROJECT_ID> --region=<REGION> --format='value(status.url)')" \
+  --push-auth-service-account=<RUNTIME_SA> \
+  --ack-deadline=10 --message-retention-duration=10m --expiration-period=never
+```
+
+Every delivery is acknowledged as soon as it's queued, so the relay keeps
+pillion's lossy contract rather than letting Pub/Sub retry into a lab that is
+down. Pub/Sub is at-least-once, so the lab will occasionally see a request
+twice. Relay throughput follows the same [sizing](#publishing-to-pubsub) rule;
+Cloud Run adds instances on top.
 
 ## Caveats & TODO
 
